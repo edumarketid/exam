@@ -45,7 +45,7 @@ const ExamModule = {
     return nowHour >= 9 ? 'SESI_2' : 'SESI_1';
   },
 
-  // Token/PIN 4-digit otomatis berganti per Hari & Sesi (Sesi 1 < 09:00, Sesi 2 >= 09:00)
+  // Token/PIN 4-digit otomatis berganti per Hari & Sesi (Sesi 1 07:30, Sesi 2 09:00)
   computeSessionRoomToken(scheduleObj = null, roomName = 'Ruang 01', forcedSession = null) {
     const now = new Date();
     const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -67,7 +67,7 @@ const ExamModule = {
     return new Promise((resolve) => {
       const tgl = String(scheduleObj?.tanggal || '').trim();
       const sessionSlot = this.resolveSessionSlot(scheduleObj);
-      const sessionLabel = sessionSlot === 'SESI_2' ? 'Sesi 2 (≥ 09:00)' : 'Sesi 1 (< 09:00)';
+      const sessionLabel = sessionSlot === 'SESI_2' ? 'Sesi 2 (09:00)' : 'Sesi 1 (07:30)';
       const savedRoom = localStorage.getItem('cbt_last_selected_room') || 'Ruang 01';
       const validRooms = this.getRoomList();
       const defaultRoom = validRooms.includes(savedRoom) ? savedRoom : 'Ruang 01';
@@ -1540,18 +1540,52 @@ const ExamModule = {
     if (navigator.onLine) {
       try {
         const client = await DB.getClient();
-        if (this.activeRecordId && client) {
-          const { error: updErr } = await client.from('hasil_ujian').update({
-            nilai: payloadHasil.nilai,
-            jumlah_pelanggaran: payloadHasil.jumlah_pelanggaran,
-            status_selesai: payloadHasil.status_selesai,
-            waktu_selesai: payloadHasil.waktu_selesai
-          }).eq('id', this.activeRecordId);
-          if (updErr) throw updErr;
-        } else {
-          await DB.insertHasilUjian(payloadHasil);
+        if (client) {
+          if (this.activeRecordId) {
+            const { error: updErr } = await client.from('hasil_ujian').update({
+              nilai: payloadHasil.nilai,
+              jumlah_pelanggaran: payloadHasil.jumlah_pelanggaran,
+              status_selesai: payloadHasil.status_selesai,
+              waktu_selesai: payloadHasil.waktu_selesai
+            }).eq('id', this.activeRecordId);
+            if (updErr) throw updErr;
+          } else {
+            const { data: existingRows } = await client
+              .from('hasil_ujian')
+              .select('*')
+              .eq('mapel', mapelName);
+
+            const sNamaNorm = this.normalizeText(student.nama || '');
+            const matchedRows = (existingRows || []).filter(r => {
+              const rId = String(r.ID_SISWA || r.id_siswa || '').trim();
+              const rNama = this.normalizeText(r.nama_siswa || r.NAMA_SISWA || '');
+              return (sId && rId === sId) || (sNamaNorm && rNama === sNamaNorm);
+            });
+
+            if (matchedRows.length > 0) {
+              matchedRows.sort((a, b) => Number(b.id || b.ID || 0) - Number(a.id || a.ID || 0));
+              const keepId = matchedRows[0].id || matchedRows[0].ID;
+
+              if (matchedRows.length > 1) {
+                const dupIds = matchedRows.slice(1).map(x => x.id || x.ID).filter(Boolean);
+                if (dupIds.length > 0) {
+                  await client.from('hasil_ujian').delete().in('id', dupIds);
+                }
+              }
+
+              const { error: updErr } = await client.from('hasil_ujian').update({
+                nilai: payloadHasil.nilai,
+                jumlah_pelanggaran: payloadHasil.jumlah_pelanggaran,
+                status_selesai: payloadHasil.status_selesai,
+                waktu_selesai: payloadHasil.waktu_selesai
+              }).eq('id', keepId);
+              if (updErr) throw updErr;
+            } else {
+              await DB.insertHasilUjian(payloadHasil);
+            }
+          }
+          savedDirectlyOnline = true;
         }
-        savedDirectlyOnline = true;
       } catch (err) {
         console.warn("[ExamModule] Gagal kirim langsung, dialihkan ke antrean offline:", err.message);
       }
