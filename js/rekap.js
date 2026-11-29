@@ -82,12 +82,79 @@ const RekapModule = {
     return `${this.normalizeText(nama)}___${this.normalizeText(kelas)}`;
   },
 
+  deduplicateHasilList(rows) {
+    const map = new Map();
+    const rankStatus = (st) => {
+      const s = this.normalizeText(st);
+      if (s === 'SELESAI') return 3;
+      if (s === 'DIDISKUALIFIKASI') return 2;
+      return 1;
+    };
+
+    (rows || []).forEach(r => {
+      const idKey = String(r.id_siswa || r.ID_SISWA || '').trim();
+      const namaKey = this.normalizeText(r.nama_siswa || r.NAMA_SISWA || '');
+      const kelasKey = this.normalizeText(r.kelas || r.KELAS || '');
+      const mapelKey = this.normalizeText(r.mapel || r.MAPEL || '');
+      const studentIdentity = idKey ? `ID:${idKey}` : `NK:${namaKey}_${kelasKey}`;
+      const key = `${studentIdentity}__${mapelKey}`;
+
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, r);
+        return;
+      }
+
+      const rRank = rankStatus(r.status_selesai);
+      const eRank = rankStatus(existing.status_selesai);
+      const rNilai = Number(r.nilai || 0);
+      const eNilai = Number(existing.nilai || 0);
+      const rId = Number(r.id || 0);
+      const eId = Number(existing.id || 0);
+
+      if (
+        rRank > eRank ||
+        (rRank === eRank && rNilai > eNilai) ||
+        (rRank === eRank && rNilai === eNilai && rId > eId)
+      ) {
+        map.set(key, r);
+      }
+    });
+
+    return Array.from(map.values());
+  },
+
+  async cleanupDuplicateRecordsInDB(rawHasil, normalizedList) {
+    if (!navigator.onLine || typeof DB === 'undefined' || typeof DB.getClient !== 'function') return;
+    if (!Array.isArray(rawHasil) || rawHasil.length <= normalizedList.length) return;
+
+    try {
+      const keepIds = new Set(normalizedList.map(item => Number(item.id)).filter(Boolean));
+      const duplicateIds = rawHasil
+        .map(r => Number(r.id || r.ID))
+        .filter(id => id && !keepIds.has(id));
+
+      if (duplicateIds.length === 0) return;
+
+      const client = await DB.getClient();
+      if (!client) return;
+
+      for (let i = 0; i < duplicateIds.length; i += 100) {
+        const chunk = duplicateIds.slice(i, i + 100);
+        await client.from('hasil_ujian').delete().in('id', chunk);
+      }
+      console.log(`[RekapModule] Berhasil membersihkan ${duplicateIds.length} baris duplikat dari database.`);
+    } catch (e) {
+      console.warn("[RekapModule] Pembersihan duplikat otomatis dilewati:", e.message);
+    }
+  },
+
   async fetchAndNormalizeHasil() {
     try {
       const rawHasil = await DB.fetchHasilUjian();
       const siswaList = State.siswaList && State.siswaList.length > 0 ? State.siswaList : await DB.fetchSiswa();
 
-      return (rawHasil || []).map(h => {
+      const mapped = (rawHasil || []).map(h => {
         const idSiswaStr = String(h.id_siswa || h.ID_SISWA || h.nisn || h.NISN || '').trim();
         const namaHasilStr = String(h.nama_siswa || h.NAMA_SISWA || h.nama || '').trim().toLowerCase();
         
@@ -120,6 +187,12 @@ const RekapModule = {
           waktu_selesai: waktuFix
         };
       });
+
+      const deduplicated = this.deduplicateHasilList(mapped);
+      if (mapped.length > deduplicated.length) {
+        this.cleanupDuplicateRecordsInDB(rawHasil, deduplicated);
+      }
+      return deduplicated;
     } catch (err) {
       console.error("[RekapModule] Gagal normalisasi hasil ujian:", err.message);
       return [];
@@ -517,8 +590,8 @@ const RekapModule = {
 
       let rowsHtml = '';
       listSiswa.forEach((h, idx) => {
-        const safeNama = String(h.nama_siswa).replace(/'/g, "\\'");
-        const safeMapel = String(h.mapel).replace(/'/g, "\\'");
+        const safeNama = String(h.nama_siswa).replace(/'/g, "\'");
+        const safeMapel = String(h.mapel).replace(/'/g, "\'");
         const isMengerjakan = h.status_selesai === 'MENGERJAKAN';
         const isDiskualifikasi = h.status_selesai === 'DIDISKUALIFIKASI';
 
