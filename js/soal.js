@@ -99,6 +99,300 @@ const SoalModule = {
     }
   },
 
+  // =========================================================================
+  // EKSTRAKTOR OTOMATIS MATERI POKOK RAPOR (±50 KATA PER MATERI) KE SUPABASE
+  // =========================================================================
+  MATERI_STOPWORDS: new Set([
+    'yang','dan','di','ke','dari','pada','untuk','dengan','adalah','atau','dalam','ini','itu',
+    'sebagai','oleh','akan','dapat','tidak','ada','jika','maka','karena','sehingga','serta',
+    'berikut','dibawah','bawah','atas','pertanyaan','soal','jawaban','benar','salah','kecuali',
+    'perhatikan','pernyataan','gambar','tabel','nomor','berdasarkan','tersebut','yaitu','yakni',
+    'antara','lain','satu','dua','tiga','empat','lima','cara','proses','fungsi','tujuan','jenis',
+    'pengertian','contoh','bagian','sistem','data','hasil','nilai','melakukan','membuat','menggunakan',
+    'manakah','apakah','bagaimana','mengapa','sebutkan','jelaskan','tentukan','hitunglah','merupakan',
+    'disebut','dimaksud','termasuk','memiliki','secara','agar','supaya','lebih','sangat','paling',
+    'suatu','setiap','semua','beberapa','banyak','sedikit','besar','kecil','utama','dasar','tepat'
+  ]),
+
+  stripHtmlToPlain(html) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = String(html || '');
+    return (tmp.textContent || tmp.innerText || '').replace(/\s+/g, ' ').trim();
+  },
+
+  extractTopKeywords(texts, limit = 6) {
+    const freq = new Map();
+    (texts || []).forEach(txt => {
+      const words = String(txt || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 4 && !this.MATERI_STOPWORDS.has(w) && !/^\d+$/.test(w));
+
+      words.forEach(w => freq.set(w, (freq.get(w) || 0) + 1));
+    });
+
+    return Array.from(freq.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([word]) => word);
+  },
+
+  buildFiftyWordMateriSentence(mapel, kelas, clusterIndex, keywords, sampleQuestionText) {
+    const kwUtama = keywords.slice(0, 3).join(', ') || String(mapel || 'materi pembelajaran').toLowerCase();
+    const kwPendukung = keywords.slice(3, 6).join(', ') || 'konsep inti, prinsip kerja, dan prosedur teknis';
+
+    const cleanedSample = String(sampleQuestionText || '')
+      .replace(/^(perhatikan\s+(gambar|tabel|ilustrasi|pernyataan|kasus|teks)\s+(berikut|di\s+bawah\s+ini)[.!:,]?\s*)/i, '')
+      .replace(/\s*(berikut\s+ini\s*(adalah|merupakan|yang\s+tepat)[^.?!]*[.?!]?)$/i, '')
+      .replace(/[?!.:;]+$/g, '')
+      .trim();
+
+    const konteksRingkas = cleanedSample
+      .split(/\s+/)
+      .slice(0, 12)
+      .join(' ')
+      .toLowerCase();
+
+    const kalimatAwal =
+      `konsep dasar serta penerapan ${kwUtama} pada mata pelajaran ${mapel} kelas ${kelas}, ` +
+      `meliputi identifikasi komponen utama, analisis keterkaitan ${kwPendukung}, serta pemecahan ` +
+      `permasalahan kontekstual yang berkaitan dengan ${konteksRingkas || 'penerapan studi kasus kejuruan'} ` +
+      `secara sistematis, cermat, dan sesuai standar operasional prosedur yang berlaku di lingkungan belajar maupun dunia kerja.`;
+
+    // Normalisasi panjang kalimat agar stabil di kisaran ~50 kata (46 - 54 kata)
+    let words = kalimatAwal.split(/\s+/).filter(Boolean);
+    if (words.length > 54) {
+      words = words.slice(0, 50);
+      return words.join(' ').replace(/[,;]+$/, '') + '.';
+    }
+    if (words.length < 46) {
+      const tambahan = 'dan evaluasi kualitas hasil kerja secara mandiri maupun kolaboratif.'.split(/\s+/);
+      words = words.concat(tambahan).slice(0, 50);
+      return words.join(' ').replace(/[,;.]+$/, '') + '.';
+    }
+    return words.join(' ');
+  },
+
+  generateMateriPokokList(mapel, kelas, questionsPkg) {
+    if (!Array.isArray(questionsPkg) || questionsPkg.length === 0) return [];
+
+    const cleanTexts = questionsPkg
+      .map(q => this.stripHtmlToPlain(q.soal_html))
+      .filter(t => t.length > 8);
+
+    if (cleanTexts.length === 0) {
+      return [
+        this.buildFiftyWordMateriSentence(mapel, kelas, 1, [], `materi pokok ${mapel}`)
+      ];
+    }
+
+    // Bagi bank soal menjadi 3 sampai 4 klaster topik berdasarkan urutan butir soal
+    const clusterCount = cleanTexts.length >= 20 ? 4 : (cleanTexts.length >= 8 ? 3 : 2);
+    const chunkSize = Math.ceil(cleanTexts.length / clusterCount);
+    const hasilMateri = [];
+
+    for (let i = 0; i < clusterCount; i++) {
+      const sliceTexts = cleanTexts.slice(i * chunkSize, (i + 1) * chunkSize);
+      if (sliceTexts.length === 0) continue;
+
+      const keywords = this.extractTopKeywords(sliceTexts, 6);
+      const sentence = this.buildFiftyWordMateriSentence(mapel, kelas, i + 1, keywords, sliceTexts[0]);
+      hasilMateri.push(sentence);
+    }
+
+    return hasilMateri;
+  },
+
+  async syncMateriRaporForPackage(mapel, kelas, customQuestions = null, customMateriList = null) {
+    try {
+      const cleanMapel = String(mapel || '').trim();
+      const cleanKelas = String(kelas || '').trim();
+      if (!cleanMapel || !cleanKelas) return [];
+
+      const pkgQuestions = Array.isArray(customQuestions)
+        ? customQuestions
+        : (State.questions || []).filter(q =>
+            this.normalizeText(q.mapel) === this.normalizeText(cleanMapel) &&
+            this.normalizeText(q.kelas) === this.normalizeText(cleanKelas)
+          );
+
+      const materiList = Array.isArray(customMateriList)
+        ? customMateriList.map(m => String(m || '').trim()).filter(Boolean)
+        : this.generateMateriPokokList(cleanMapel, cleanKelas, pkgQuestions);
+
+      const client = await DB.getClient();
+      if (!client) return materiList;
+
+      if (materiList.length === 0) {
+        await client
+          .from('materi_rapor_cbt')
+          .delete()
+          .eq('mapel', cleanMapel)
+          .eq('kelas', cleanKelas);
+        return [];
+      }
+
+      const { error } = await client
+        .from('materi_rapor_cbt')
+        .upsert(
+          {
+            mapel: cleanMapel,
+            kelas: cleanKelas,
+            materi_list: materiList,
+            updated_at: new Date().toISOString()
+          },
+          { onConflict: 'mapel,kelas' }
+        );
+
+      if (error) {
+        console.warn('[SoalModule] Gagal menyimpan materi_rapor_cbt:', error.message);
+      } else {
+        console.log(`[SoalModule] Materi rapor tersinkron (${cleanMapel} - ${cleanKelas}):`, materiList.length, 'materi');
+      }
+      return materiList;
+    } catch (err) {
+      console.warn('[SoalModule] syncMateriRaporForPackage dilewati:', err.message);
+      return [];
+    }
+  },
+
+  async syncAllPackagesMateriRapor() {
+    const accessible = (State.questions || []).filter(q => this.isPairAllowed(q.mapel, q.kelas));
+    if (accessible.length === 0) {
+      alert("Belum ada paket soal yang tersedia untuk diekstrak materinya.");
+      return;
+    }
+
+    const groups = new Map();
+    accessible.forEach(q => {
+      const key = `${q.mapel}___${q.kelas}`;
+      if (!groups.has(key)) groups.set(key, { mapel: q.mapel, kelas: q.kelas, items: [] });
+      groups.get(key).items.push(q);
+    });
+
+    let successCount = 0;
+    for (const grp of groups.values()) {
+      const res = await this.syncMateriRaporForPackage(grp.mapel, grp.kelas, grp.items);
+      if (res.length > 0) successCount++;
+    }
+
+    alert(`Berhasil mengekstrak & menyimpan tabel Materi Pokok Rapor (±50 kata/materi) untuk ${successCount} paket mata pelajaran ke Supabase!`);
+  },
+
+  async openMateriRaporModal(encodedMapel, encodedKelas) {
+    const mapel = decodeURIComponent(encodedMapel);
+    const kelas = decodeURIComponent(encodedKelas);
+
+    const questionsPkg = (State.questions || []).filter(q =>
+      this.normalizeText(q.mapel) === this.normalizeText(mapel) &&
+      this.normalizeText(q.kelas) === this.normalizeText(kelas)
+    );
+
+    if (questionsPkg.length === 0) {
+      alert("Paket soal tidak ditemukan.");
+      return;
+    }
+
+    // Cek apakah sudah tersimpan di tabel materi_rapor_cbt; jika belum, generate otomatis
+    let materiList = [];
+    let isFromDb = false;
+    try {
+      const client = await DB.getClient();
+      if (client) {
+        const { data } = await client
+          .from('materi_rapor_cbt')
+          .select('materi_list')
+          .eq('mapel', mapel)
+          .eq('kelas', kelas)
+          .maybeSingle();
+
+        if (data && Array.isArray(data.materi_list) && data.materi_list.length > 0) {
+          materiList = data.materi_list;
+          isFromDb = true;
+        }
+      }
+    } catch (e) {}
+
+    if (materiList.length === 0) {
+      materiList = await this.syncMateriRaporForPackage(mapel, kelas, questionsPkg);
+    }
+
+    let modalEl = document.getElementById('modal-materi-rapor-cbt');
+    if (!modalEl) {
+      modalEl = document.createElement('div');
+      modalEl.id = 'modal-materi-rapor-cbt';
+      modalEl.className = "fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4";
+      document.body.appendChild(modalEl);
+    }
+
+    const renderInputs = (list) => list.map((teks, idx) => {
+      const jumlahKata = String(teks || '').trim().split(/\s+/).filter(Boolean).length;
+      return `
+        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+          <div class="flex justify-between items-center">
+            <span class="font-bold text-amber-900">Materi Pokok ${idx + 1}</span>
+            <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+              ${jumlahKata} kata
+            </span>
+          </div>
+          <textarea rows="3" class="materi-rapor-textarea w-full border border-slate-300 rounded-lg p-2.5 text-xs leading-relaxed bg-white focus:ring-2 focus:ring-amber-500">${teks}</textarea>
+        </div>
+      `;
+    }).join('');
+
+    modalEl.innerHTML = `
+      <div class="bg-white rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200">
+        <div class="p-4 bg-amber-800 text-white flex flex-wrap justify-between items-center gap-2">
+          <div>
+            <h3 class="font-bold text-sm">📚 Materi Pokok Rapor Otomatis (±50 Kata / Materi)</h3>
+            <p class="text-[11px] text-amber-200 mt-0.5">${mapel} • Kelas: ${kelas} ${isFromDb ? '• Tersimpan di Supabase' : '• Baru Diekstrak'}</p>
+          </div>
+          <button onclick="document.getElementById('modal-materi-rapor-cbt').classList.add('hidden')"
+                  class="bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-lg text-xs font-bold">
+            ✕ Tutup
+          </button>
+        </div>
+
+        <div class="p-4 overflow-y-auto space-y-3 text-xs">
+          <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 leading-relaxed">
+            <strong>Format Lanjutan Deskripsi Rapor:</strong> Kalimat materi pokok di bawah ini otomatis tersimpan ke tabel <code class="font-mono bg-white px-1 rounded">materi_rapor_cbt</code> untuk ditarik ke aplikasi <strong>e-Nilai</strong> sebagai lanjutan template capaian kompetensi. Anda dapat menyunting redaksinya jika diperlukan.
+          </div>
+
+          <div id="materi-rapor-inputs-container" class="space-y-3">
+            ${renderInputs(materiList)}
+          </div>
+        </div>
+
+        <div class="p-4 border-t bg-slate-50 flex flex-wrap justify-between items-center gap-2 text-xs">
+          <button type="button" id="btn-regenerate-materi-modal"
+                  class="bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold px-3.5 py-2 rounded-xl transition">
+            🔄 Ekstrak Ulang dari Soal
+          </button>
+          <button type="button" id="btn-save-materi-modal"
+                  class="bg-amber-700 hover:bg-amber-800 text-white font-bold px-5 py-2 rounded-xl shadow transition">
+            💾 Simpan ke Tabel Materi Rapor
+          </button>
+        </div>
+      </div>
+    `;
+
+    modalEl.classList.remove('hidden');
+
+    document.getElementById('btn-regenerate-materi-modal').onclick = () => {
+      const fresh = this.generateMateriPokokList(mapel, kelas, questionsPkg);
+      document.getElementById('materi-rapor-inputs-container').innerHTML = renderInputs(fresh);
+    };
+
+    document.getElementById('btn-save-materi-modal').onclick = async () => {
+      const textareas = modalEl.querySelectorAll('.materi-rapor-textarea');
+      const editedList = Array.from(textareas).map(ta => ta.value.trim()).filter(Boolean);
+      await this.syncMateriRaporForPackage(mapel, kelas, questionsPkg, editedList);
+      alert(`Berhasil menyimpan ${editedList.length} materi pokok rapor untuk "${mapel} (${kelas})" ke Supabase!`);
+      modalEl.classList.add('hidden');
+    };
+  },
+
   async loadAndRender() {
     try {
       console.log("[SoalModule] Menarik seluruh data Bank Soal dari Supabase...");
@@ -293,6 +587,20 @@ const SoalModule = {
       return;
     }
 
+    // Bar utilitas sinkronisasi massal Materi Rapor ke Supabase
+    const syncAllBar = document.createElement('div');
+    syncAllBar.className = "flex flex-wrap justify-between items-center gap-2 p-3 rounded-xl bg-amber-50/80 border border-amber-200 mb-4 text-xs";
+    syncAllBar.innerHTML = `
+      <span class="text-amber-950 font-medium">
+        <strong>Integrasi Deskripsi Rapor:</strong> Ekstrak otomatis materi pokok (±50 kata/materi) dari Bank Soal ke tabel Supabase.
+      </span>
+      <button type="button" onclick="SoalModule.syncAllPackagesMateriRapor()"
+              class="bg-amber-700 hover:bg-amber-800 text-white font-bold px-3.5 py-1.5 rounded-lg shadow-xs transition flex items-center gap-1.5">
+        <span>🔄 Generate Materi Rapor Semua Paket</span>
+      </button>
+    `;
+    container.appendChild(syncAllBar);
+
     const groupedByMapelKelas = {};
     filtered.forEach(q => {
       const mapelName = q.mapel || 'Tanpa Mapel';
@@ -384,7 +692,14 @@ const SoalModule = {
             </div>
           </div>
 
-          <div class="flex items-center space-x-2" onclick="event.stopPropagation()">
+          <div class="flex flex-wrap items-center gap-2" onclick="event.stopPropagation()">
+            <!-- TOMBOL MATERI POKOK RAPOR (±50 KATA/MATERI) -->
+            <button onclick="SoalModule.openMateriRaporModal('${encodeURIComponent(groupData.mapel)}', '${encodeURIComponent(groupData.kelas)}')" 
+                    title="Lihat, Edit & Sinkronkan Materi Pokok Rapor (±50 Kata)"
+                    class="bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow transition flex items-center gap-1.5">
+              <span>📚 Materi Rapor</span>
+            </button>
+
             <!-- TOMBOL KISI-KISI SOAL SISWA (DI SAMPING ANALISIS) -->
             <button onclick="SoalModule.openKisiKisiModal('${encodeURIComponent(groupData.mapel)}', '${encodeURIComponent(groupData.kelas)}')" 
                     title="Lihat & Cetak Kisi-Kisi Belajar Siswa"
@@ -841,6 +1156,8 @@ const SoalModule = {
     try {
       const targetSoal = (State.questions || []).filter(q => q.id === id);
       const remainingSoal = (State.questions || []).filter(q => q.id !== id);
+      const affectedMapel = targetSoal[0]?.mapel;
+      const affectedKelas = targetSoal[0]?.kelas;
 
       const client = await DB.getClient();
       const { error } = await client.from('bank_soal').delete().eq('id', id);
@@ -854,6 +1171,9 @@ const SoalModule = {
 
       alert(`Soal #${nomorUrut} berhasil dihapus dari Bank Soal${msgImg}.`);
       await this.loadAndRender();
+      if (affectedMapel && affectedKelas) {
+        await this.syncMateriRaporForPackage(affectedMapel, affectedKelas);
+      }
     } catch (err) {
       alert("Gagal menghapus soal: " + err.message);
     }
@@ -894,6 +1214,7 @@ const SoalModule = {
 
       alert(`Berhasil menghapus seluruh ${idsToDelete.length} butir soal pada paket "${mapel} (${kelas})".${msgImg}`);
       await this.loadAndRender();
+      await this.syncMateriRaporForPackage(mapel, kelas, []);
     } catch (err) {
       alert("Gagal menghapus paket soal: " + err.message);
     }
@@ -1089,9 +1410,11 @@ const SoalModule = {
         const { data, error } = await client.from('bank_soal').insert(payloadBatch);
         if (error) throw error;
 
-        alert(`Berhasil mengunggah ${payloadBatch.length} butir soal ke Supabase untuk kelas (${kelasTargetStr})!`);
-        fileInput.value = '';
         await this.loadAndRender();
+        await this.syncMateriRaporForPackage(mapelSelect, kelasTargetStr);
+
+        alert(`Berhasil mengunggah ${payloadBatch.length} butir soal & menyimpan materi pokok rapor otomatis untuk kelas (${kelasTargetStr})!`);
+        fileInput.value = '';
 
         const fMapel = document.getElementById('bank-filter-mapel');
         const fKelas = document.getElementById('bank-filter-kelas');
@@ -1182,6 +1505,7 @@ const SoalModule = {
       alert("Perubahan soal berhasil disimpan!");
       this.closeEditModal();
       await this.loadAndRender();
+      await this.syncMateriRaporForPackage(payload.mapel, payload.kelas);
     } catch (err) {
       alert("Gagal update soal: " + err.message);
     }
